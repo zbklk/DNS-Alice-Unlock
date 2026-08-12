@@ -1,11 +1,18 @@
 #!/bin/bash
 
 # 一键管理和配置 dnsmasq 脚本
-# 请确保使用 sudo 或 root 权限运行此脚本
+# 请确保使用 root 权限运行此脚本
 
 # 脚本版本和更新时间
-VERSION="V_1.3.5"
+VERSION="V_1.4.0"
 LAST_UPDATED=$(date +"%Y-%m-%d")
+
+# Fork 后只需修改下面的默认仓库，或在运行时设置 DNS_UNLOCK_REPO/DNS_UNLOCK_BRANCH。
+REPO_SLUG="${DNS_UNLOCK_REPO:-Jimmyzxk/DNS-Alice-Unlock}"
+REPO_BRANCH="${DNS_UNLOCK_BRANCH:-main}"
+RAW_BASE_URL="https://raw.githubusercontent.com/${REPO_SLUG}/${REPO_BRANCH}"
+SMARTDNS_CONFIG_FILE="/etc/smartdns/smartdns.conf"
+SMARTDNS_STATE_DIR="/var/lib/dns-alice-unlock"
 
 # 检查是否以 root 身份运行6
 if [ "$EUID" -ne 0 ]; then
@@ -22,16 +29,16 @@ fi
 # 检查 curl 和 jq 是否安装，未安装则自动安装
 if ! command -v curl &> /dev/null; then
     echo -e "\033[31mcurl 未安装，正在安装...\033[0m"
-    sudo apt-get update && sudo apt-get install -y curl
+    apt-get update && apt-get install -y curl
 fi
 
 if ! command -v jq &> /dev/null; then
     echo -e "\033[31mjq 未安装，正在安装...\033[0m"
-    sudo apt-get update && sudo apt-get install -y jq
+    apt-get update && apt-get install -y jq
 fi
 
 # 指定配置文件的下载地址
-CONFIG_URL="https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dnsmasq.conf"
+CONFIG_URL="${RAW_BASE_URL}/dnsmasq.conf"
 CONFIG_FILE="/etc/dnsmasq.conf"
 SCRIPT_NAME="dns-unlock.sh"
 SCRIPT_PATH="/root/$SCRIPT_NAME"
@@ -42,8 +49,8 @@ AUTHOR="Jimmydada"
 create_symlink() {
   if [ ! -f "$SYMLINK_PATH" ]; then
     echo -e "\033[1;32m首次运行，创建快捷命令 ddns...\033[0m"
-    sudo ln -sf "$SCRIPT_PATH" "$SYMLINK_PATH"
-    sudo chmod +x "$SYMLINK_PATH"
+    ln -sf "$SCRIPT_PATH" "$SYMLINK_PATH"
+    chmod +x "$SYMLINK_PATH"
     echo -e "\033[1;32m快捷命令 ddns 创建成功！\033[0m"
   else
     echo -e "\033[1;33m快捷指令 ddns 快速进入设置\033[0m"
@@ -111,46 +118,148 @@ check_and_release_port() {
   fi
 }
 
-# 检查并停止占用端口 53 的服务
-stop_services_using_port_53() {
-    PORT_IN_USE=$(sudo netstat -tuln | grep ':53')
-    if [ -n "$PORT_IN_USE" ]; then
-        echo -e "\033[1;34m端口 53 已被占用，检查是否为 systemd-resolved...\033[0m"
-        
-        # 检查是否是 systemd-resolved 占用了端口
-        SYSTEMD_RESOLVED=$(ps aux | grep 'systemd-resolved' | grep -v 'grep')
-        if [ -n "$SYSTEMD_RESOLVED" ]; then
-            echo -e "\033[1;33msystemd-resolved 正在占用端口 53，停止 systemd-resolved 服务...\033[0m"
-            sudo systemctl stop systemd-resolved
-            sudo systemctl disable systemd-resolved
-        fi
-
-        # 检查并停止 dnsmasq 服务
-        DNSMASQ=$(ps aux | grep 'dnsmasq' | grep -v 'grep')
-        if [ -n "$DNSMASQ" ]; then
-            echo -e "\033[1;33mdnsmasq 正在占用端口 53，停止 dnsmasq 服务...\033[0m"
-            sudo systemctl stop dnsmasq
-            sudo systemctl disable dnsmasq
-        fi
-
-  # 强制停止占用端口 53 的所有进程
-  echo -e "\033[1;33m发现其他进程占用端口 53，强制停止这些进程...\033[0m"
-  PIDS=$(sudo lsof -t -i :53)
-  if [ -n "$PIDS" ]; then
-    for PID in $PIDS; do
-      if [[ "$PID" =~ ^[0-9]+$ ]]; then
-        sudo kill -9 "$PID"
-        echo -e "\033[1;32m已强制停止进程 PID: $PID\033[0m"
-      else
-        echo -e "\033[1;31m无效的 PID: $PID，跳过...\033[0m"
-      fi
-    done
-  else
-    echo -e "\033[1;32m没有发现占用端口 53 的进程。\033[0m"
+# 记录被 SmartDNS 替代的系统服务状态，卸载时按原状态恢复。
+record_service_state() {
+  local service="$1"
+  mkdir -p "$SMARTDNS_STATE_DIR"
+  if [ ! -f "$SMARTDNS_STATE_DIR/${service}.state" ]; then
+    {
+      systemctl is-enabled "$service" 2>/dev/null || true
+      systemctl is-active "$service" 2>/dev/null || true
+    } > "$SMARTDNS_STATE_DIR/${service}.state"
   fi
-else
-  echo -e "\033[1;32m端口 53 未被占用，可以继续配置！\033[0m"
-fi
+}
+
+stop_known_dns_service() {
+  local service="$1"
+  record_service_state "$service"
+  echo -e "\033[1;33m停止占用 53 端口的 $service 服务...\033[0m"
+  systemctl stop "$service" || return 1
+  systemctl disable "$service" >/dev/null 2>&1 || true
+}
+
+port_53_listener_pids() {
+  {
+    lsof -t -nP -iTCP:53 -sTCP:LISTEN 2>/dev/null
+    lsof -nP -iUDP:53 2>/dev/null | awk 'NR > 1 && $9 !~ /->/ && $9 ~ /:53$/ {print $2}'
+  } | sort -u
+}
+
+show_port_53_listeners() {
+  lsof -nP -iTCP:53 -sTCP:LISTEN 2>/dev/null || true
+  lsof -nP -iUDP:53 2>/dev/null | awk 'NR == 1 || ($9 !~ /->/ && $9 ~ /:53$/)' || true
+}
+
+check_port_53_is_manageable() {
+  local pid process pids
+
+  pids=$(port_53_listener_pids)
+  for pid in $pids; do
+    process=$(ps -p "$pid" -o comm= 2>/dev/null | xargs)
+    case "$process" in
+      smartdns|dnsmasq|systemd-resolve|systemd-resolved) ;;
+      *)
+        echo -e "\033[31m[错误] 端口 53 被未知进程占用，现有配置未改动：\033[0m"
+        show_port_53_listeners
+        return 1
+        ;;
+    esac
+  done
+}
+
+# 仅停止已知 DNS 服务。遇到未知进程时中止，避免误杀业务进程。
+stop_services_using_port_53() {
+  local pid process pids
+
+  pids=$(port_53_listener_pids)
+  if [ -z "$pids" ]; then
+    echo -e "\033[1;32m端口 53 未被占用，可以继续配置。\033[0m"
+    return 0
+  fi
+
+  for pid in $pids; do
+    process=$(ps -p "$pid" -o comm= 2>/dev/null | xargs)
+    case "$process" in
+      smartdns)
+        systemctl stop smartdns || return 1
+        ;;
+      dnsmasq)
+        stop_known_dns_service dnsmasq || return 1
+        ;;
+      systemd-resolve|systemd-resolved)
+        stop_known_dns_service systemd-resolved || return 1
+        ;;
+      *)
+        echo -e "\033[31m[错误] 端口 53 被未知进程占用，已停止安装以避免误杀：\033[0m"
+        show_port_53_listeners
+        echo -e "\033[1;33m请先确认并手动处理该服务，然后重新运行。\033[0m"
+        return 1
+        ;;
+    esac
+  done
+
+  if [ -n "$(port_53_listener_pids)" ]; then
+    echo -e "\033[31m[错误] 端口 53 仍被占用，未继续安装。\033[0m"
+    show_port_53_listeners
+    return 1
+  fi
+}
+
+backup_resolv_conf_once() {
+  mkdir -p "$SMARTDNS_STATE_DIR"
+  if [ -e "$SMARTDNS_STATE_DIR/resolv.conf" ] || [ -L "$SMARTDNS_STATE_DIR/resolv.conf" ]; then
+    return 0
+  fi
+
+  chattr -i /etc/resolv.conf >/dev/null 2>&1 || true
+  if [ -L /etc/resolv.conf ]; then
+    readlink /etc/resolv.conf > "$SMARTDNS_STATE_DIR/resolv.conf.link"
+    cp -L /etc/resolv.conf "$SMARTDNS_STATE_DIR/resolv.conf"
+  else
+    cp -a /etc/resolv.conf "$SMARTDNS_STATE_DIR/resolv.conf"
+  fi
+}
+
+use_smartdns_as_system_resolver() {
+  backup_resolv_conf_once || return 1
+  chattr -i /etc/resolv.conf >/dev/null 2>&1 || true
+  rm -f /etc/resolv.conf
+  printf 'nameserver 127.0.0.1\noptions timeout:2 attempts:2\n' > /etc/resolv.conf || return 1
+
+  echo -e "\033[1;34m是否锁定 /etc/resolv.conf，防止云平台或网络服务覆盖？[y/N]\033[0m"
+  read -r lock_resolv
+  if [[ "$lock_resolv" =~ ^[Yy]$ ]]; then
+    chattr +i /etc/resolv.conf || return 1
+    echo -e "\033[1;32m/etc/resolv.conf 已锁定。\033[0m"
+  fi
+}
+
+restore_resolv_conf() {
+  local link_target
+  chattr -i /etc/resolv.conf >/dev/null 2>&1 || true
+  rm -f /etc/resolv.conf
+
+  if [ -f "$SMARTDNS_STATE_DIR/resolv.conf.link" ]; then
+    link_target=$(cat "$SMARTDNS_STATE_DIR/resolv.conf.link")
+    ln -s "$link_target" /etc/resolv.conf
+  elif [ -f "$SMARTDNS_STATE_DIR/resolv.conf" ]; then
+    cp -a "$SMARTDNS_STATE_DIR/resolv.conf" /etc/resolv.conf
+  else
+    printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > /etc/resolv.conf
+  fi
+}
+
+restore_recorded_service() {
+  local service="$1"
+  local state_file="$SMARTDNS_STATE_DIR/${service}.state"
+  [ -f "$state_file" ] || return 0
+
+  if grep -qx 'enabled' "$state_file"; then
+    systemctl enable "$service" >/dev/null 2>&1 || true
+  fi
+  if grep -qx 'active' "$state_file"; then
+    systemctl start "$service" >/dev/null 2>&1 || true
+  fi
 }
 
 
@@ -170,7 +279,7 @@ set_and_lock_resolv_conf() {
 # 公共函数 - 更新系统和包管理器
 update_system() {
     echo -e "\033[1;33m正在更新系统和包管理器...\033[0m"
-    sudo apt-get update -y && sudo apt-get upgrade -y
+    apt-get update -y && apt-get upgrade -y
     if [ $? -eq 0 ]; then
         echo -e "\033[1;32m系统和包管理器已更新至最新版本！\033[0m"
     else
@@ -181,11 +290,10 @@ update_system() {
 
 # 公共函数 - 检测并安装必要软件
 check_and_install_software() {
-    REQUIRED_SOFTWARE=("curl" "lsof")
-    for software in "${REQUIRED_SOFTWARE[@]}"; do
+    for software in curl lsof; do
         if ! command -v $software &> /dev/null; then
             echo -e "\033[1;33m检测到 $software 未安装，正在安装...\033[0m"
-            sudo apt-get install -y $software
+            apt-get update && apt-get install -y "$software"
             if [ $? -eq 0 ]; then
                 echo -e "\033[1;32m$software 安装成功！\033[0m"
             else
@@ -199,49 +307,184 @@ check_and_install_software() {
 }
 
 install_smartdns() {
-    # 检测系统类型
-    SYSTEM_NAME=$(grep '^ID=' /etc/os-release | cut -d= -f2 | tr -d '"')
-    echo -e "\033[1;34m检测到当前系统为：$SYSTEM_NAME\033[0m"
+  local dpkg_arch release_arch metadata deb_url temp_deb
 
-    # 检查 SmartDNS 是否已经安装
-    if command -v smartdns >/dev/null 2>&1; then
-        echo -e "\033[1;32mSmartDNS 已安装，无需重复安装。\033[0m"
-        return
+  if command -v smartdns >/dev/null 2>&1; then
+    echo -e "\033[1;32mSmartDNS 已安装：$(smartdns -v 2>/dev/null | head -n 1)\033[0m"
+    return 0
+  fi
+
+  dpkg_arch=$(dpkg --print-architecture)
+  case "$dpkg_arch" in
+    amd64) release_arch="x86_64" ;;
+    arm64) release_arch="aarch64" ;;
+    armhf) release_arch="arm" ;;
+    i386) release_arch="x86" ;;
+    mips) release_arch="mips" ;;
+    mipsel) release_arch="mipsel" ;;
+    *)
+      echo -e "\033[31m[错误] 暂不支持当前架构：$dpkg_arch\033[0m"
+      return 1
+      ;;
+  esac
+
+  metadata=$(mktemp /tmp/smartdns-release.XXXXXX.json) || return 1
+  temp_deb=$(mktemp /tmp/smartdns.XXXXXX.deb) || {
+    rm -f "$metadata"
+    return 1
+  }
+
+  echo -e "\033[1;34m正在查询 SmartDNS 官方最新稳定版本（架构：$dpkg_arch）...\033[0m"
+  if curl --fail --location --silent --show-error --retry 3 \
+    --connect-timeout 10 --max-time 60 \
+    "https://api.github.com/repos/pymumu/smartdns/releases/latest" -o "$metadata"; then
+    deb_url=$(jq -r --arg arch "$release_arch" \
+      '.assets[] | select(.name | endswith("." + $arch + "-debian-all.deb")) | .browser_download_url' \
+      "$metadata" | head -n 1)
+  fi
+
+  if [ -n "$deb_url" ] && [ "$deb_url" != "null" ] && \
+    curl --fail --location --show-error --retry 3 \
+      --connect-timeout 10 --max-time 300 "$deb_url" -o "$temp_deb" && \
+    dpkg-deb --info "$temp_deb" >/dev/null 2>&1; then
+    echo -e "\033[1;34m正在安装官方最新 SmartDNS 软件包...\033[0m"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "$temp_deb"
+  else
+    echo -e "\033[1;33m未能获取匹配的官方安装包，改用系统软件源...\033[0m"
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y smartdns
+  fi
+
+  rm -f "$metadata" "$temp_deb"
+
+  if ! command -v smartdns >/dev/null 2>&1; then
+    echo -e "\033[31m[错误] SmartDNS 安装失败，请检查网络和系统软件源。\033[0m"
+    return 1
+  fi
+
+  echo -e "\033[1;32mSmartDNS 安装成功：$(smartdns -v 2>/dev/null | head -n 1)\033[0m"
+}
+
+is_valid_ipv4() {
+  local ip="$1" octet old_ifs
+
+  [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || return 1
+  old_ifs="$IFS"
+  IFS='.'
+  set -- $ip
+  IFS="$old_ifs"
+  [ "$#" -eq 4 ] || return 1
+  for octet in "$@"; do
+    [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+    [ "$octet" -ge 0 ] && [ "$octet" -le 255 ] || return 1
+  done
+}
+
+download_smartdns_config() {
+  local destination="$1"
+  curl --fail --location --show-error --retry 3 \
+    --connect-timeout 10 --max-time 60 \
+    "${RAW_BASE_URL}/smartdns.conf" -o "$destination" && [ -s "$destination" ]
+}
+
+rollback_smartdns_config() {
+  local backup_file="$1"
+  systemctl stop smartdns >/dev/null 2>&1 || true
+  if [ -n "$backup_file" ] && [ -f "$backup_file" ]; then
+    cp -a "$backup_file" "$SMARTDNS_CONFIG_FILE"
+    systemctl restart smartdns >/dev/null 2>&1 || true
+  else
+    rm -f "$SMARTDNS_CONFIG_FILE"
+  fi
+}
+
+configure_smartdns() {
+  local candidate backup_file change_ip new_ip1 new_ip2
+  local default_ip1="154.12.177.22"
+  local default_ip2="157.20.104.47"
+
+  mkdir -p /etc/smartdns/cache "$SMARTDNS_STATE_DIR" || return 1
+  candidate=$(mktemp /tmp/smartdns.conf.XXXXXX) || return 1
+
+  echo -e "\033[1;34m正在从 ${REPO_SLUG}@${REPO_BRANCH} 下载 SmartDNS 配置...\033[0m"
+  if ! download_smartdns_config "$candidate"; then
+    echo -e "\033[31m[错误] 配置文件下载失败，现有配置未改动。\033[0m"
+    rm -f "$candidate"
+    return 1
+  fi
+
+  if ! grep -qE '^[[:space:]]*bind[[:space:]]' "$candidate" || \
+     ! grep -qE '^[[:space:]]*server[[:space:]]' "$candidate"; then
+    echo -e "\033[31m[错误] 下载的文件不像有效的 SmartDNS 配置，现有配置未改动。\033[0m"
+    rm -f "$candidate"
+    return 1
+  fi
+
+  echo -e "\033[1;34m默认解锁 DNS：HK=$default_ip1，SG=$default_ip2\033[0m"
+  echo -e "\033[1;34m是否替换为你自己的解锁 DNS？[y/N]\033[0m"
+  read -r change_ip
+  if [[ "$change_ip" =~ ^[Yy]$ ]]; then
+    echo -e "\033[1;34m请输入 HK 解锁 DNS IPv4（留空保留 $default_ip1）：\033[0m"
+    read -r new_ip1
+    if [ -n "$new_ip1" ]; then
+      if ! is_valid_ipv4 "$new_ip1"; then
+        echo -e "\033[31m[错误] HK DNS 不是有效 IPv4，现有配置未改动。\033[0m"
+        rm -f "$candidate"
+        return 1
+      fi
+      sed -i "s/${default_ip1//./\\.}/$new_ip1/g" "$candidate"
     fi
 
-    if [[ "$SYSTEM_NAME" == "ubuntu" ]]; then
-        echo -e "\033[1;34mUbuntu 系统，使用 DEB 包安装 SmartDNS...\033[0m"
-        DEB_URL="https://github.com/pymumu/smartdns/releases/download/Release46/smartdns.1.2024.06.12-2222.x86_64-debian-all.deb"
-        TEMP_DEB="/tmp/smartdns.deb"
-
-        wget "$DEB_URL" -O "$TEMP_DEB"
-        if [ $? -ne 0 ]; then
-            echo -e "\033[31m[错误] SmartDNS 安装包下载失败，请检查网络连接！\033[0m"
-            exit 1
-        fi
-
-        dpkg -i "$TEMP_DEB"
-        if [ $? -ne 0 ]; then
-            echo -e "\033[31m[警告] 安装依赖失败，尝试修复...\033[0m"
-            apt-get -f install -y
-        fi
-
-        rm -f "$TEMP_DEB"
-    else
-        echo -e "\033[1;34m非 Ubuntu 系统，使用 apt 安装 SmartDNS...\033[0m"
-        apt update && apt install -y smartdns
-        if [ $? -ne 0 ]; then
-            echo -e "\033[31m[错误] SmartDNS 安装失败，请检查系统环境！\033[0m"
-            exit 1
-        fi
+    echo -e "\033[1;34m请输入 SG 解锁 DNS IPv4（留空保留 $default_ip2）：\033[0m"
+    read -r new_ip2
+    if [ -n "$new_ip2" ]; then
+      if ! is_valid_ipv4 "$new_ip2"; then
+        echo -e "\033[31m[错误] SG DNS 不是有效 IPv4，现有配置未改动。\033[0m"
+        rm -f "$candidate"
+        return 1
+      fi
+      sed -i "s/${default_ip2//./\\.}/$new_ip2/g" "$candidate"
     fi
+  fi
 
-    if command -v smartdns >/dev/null 2>&1; then
-        echo -e "\033[1;32mSmartDNS 安装成功！\033[0m"
-    else
-        echo -e "\033[31m[错误] SmartDNS 安装失败，请检查手动安装！\033[0m"
-        exit 1
-    fi
+  if ! check_port_53_is_manageable; then
+    rm -f "$candidate"
+    return 1
+  fi
+
+  if [ -f "$SMARTDNS_CONFIG_FILE" ]; then
+    backup_file="${SMARTDNS_CONFIG_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
+    cp -a "$SMARTDNS_CONFIG_FILE" "$backup_file" || {
+      rm -f "$candidate"
+      return 1
+    }
+  fi
+
+  install -m 0644 "$candidate" "${SMARTDNS_CONFIG_FILE}.new" || {
+    rm -f "$candidate"
+    return 1
+  }
+  rm -f "$candidate"
+  mv "${SMARTDNS_CONFIG_FILE}.new" "$SMARTDNS_CONFIG_FILE"
+
+  if ! stop_services_using_port_53; then
+    rollback_smartdns_config "$backup_file"
+    return 1
+  fi
+  if ! systemctl enable --now smartdns; then
+    echo -e "\033[31m[错误] SmartDNS 启动失败，正在恢复上一份配置...\033[0m"
+    rollback_smartdns_config "$backup_file"
+    journalctl -u smartdns -n 20 --no-pager 2>/dev/null || true
+    return 1
+  fi
+
+  if ! show_port_53_listeners | grep -q smartdns; then
+    echo -e "\033[31m[错误] SmartDNS 未监听 53 端口，系统 DNS 未修改。\033[0m"
+    rollback_smartdns_config "$backup_file"
+    return 1
+  fi
+
+  use_smartdns_as_system_resolver || return 1
+  echo -e "\033[1;32mSmartDNS 配置完成并已监听 53 端口。\033[0m"
 }
 
 # 显示标题和备注
@@ -356,7 +599,7 @@ case $main_choice in
     echo -e "\033[1;33m正在卸载 dnsmasq 并恢复系统默认配置...\033[0m"
 
     # 卸载 dnsmasq
-    sudo apt-get purge -y dnsmasq
+    apt-get purge -y dnsmasq
     if [ $? -eq 0 ]; then
         echo -e "\033[1;32mdnsmasq 已成功卸载！\033[0m"
     else
@@ -365,13 +608,13 @@ case $main_choice in
     fi
 
     # 禁用 dnsmasq 服务
-    sudo systemctl disable --now dnsmasq &> /dev/null
+    systemctl disable --now dnsmasq &> /dev/null
     echo -e "\033[1;32mdnsmasq 服务已停止并禁用。\033[0m"
 
     # 删除残留配置文件
     CONFIG_FILE="/etc/dnsmasq.conf"
     if [ -f "$CONFIG_FILE" ]; then
-        sudo rm -f "$CONFIG_FILE"
+        rm -f "$CONFIG_FILE"
         echo -e "\033[1;32m残留配置文件已清理：$CONFIG_FILE\033[0m"
     fi
 
@@ -379,9 +622,9 @@ case $main_choice in
     echo -e "\033[1;33m正在恢复系统 DNS 配置到 8.8.8.8...\033[0m"
     RESOLV_FILE="/etc/resolv.conf"
     if [ -f "$RESOLV_FILE" ]; then
-        sudo chattr -i "$RESOLV_FILE" &> /dev/null  # 解除锁定
-        echo -e "nameserver 8.8.8.8" | sudo tee "$RESOLV_FILE" > /dev/null
-        sudo chattr +i "$RESOLV_FILE" &> /dev/null  # 锁定配置
+        chattr -i "$RESOLV_FILE" &> /dev/null  # 解除锁定
+        echo -e "nameserver 8.8.8.8" | tee "$RESOLV_FILE" > /dev/null
+        chattr +i "$RESOLV_FILE" &> /dev/null  # 锁定配置
         echo -e "\033[1;32m系统 DNS 已恢复为 8.8.8.8。\033[0m"
     else
         echo -e "\033[31m未找到 $RESOLV_FILE 文件，请手动检查。\033[0m"
@@ -389,7 +632,7 @@ case $main_choice in
 
     # 重启网络服务
     echo -e "\033[1;33m正在重启网络服务...\033[0m"
-    sudo systemctl restart systemd-resolved
+    systemctl restart systemd-resolved
     if [ $? -eq 0 ]; then
         echo -e "\033[1;32m网络服务已成功重启。\033[0m"
     else
@@ -413,19 +656,19 @@ case $main_choice in
     case $update_choice in
   1)
     # 更新为 HK 配置
-    CONFIG_URL="https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dnsmasq.conf.hk"
+    CONFIG_URL="${RAW_BASE_URL}/dnsmasq.conf.hk"
     TARGET_FILE="dnsmasq.conf.hk"
     REGION="HK"
     ;;
   2)
     # 更新为 SG 配置
-    CONFIG_URL="https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dnsmasq.conf.sg"
+    CONFIG_URL="${RAW_BASE_URL}/dnsmasq.conf.sg"
     TARGET_FILE="dnsmasq.conf.sg"
     REGION="SG"
     ;;
   3)
     # 更新为全量配置
-    CONFIG_URL="https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dnsmasq.conf.allsg"
+    CONFIG_URL="${RAW_BASE_URL}/dnsmasq.conf.allsg"
     TARGET_FILE="dnsmasq.conf.allsg"
     REGION="AllSG"
     ;;
@@ -523,98 +766,9 @@ case $main_choice in
 
   case $smartdns_choice in
   1)
-# 检测并安装必要软件
-check_and_install_software
-
-# 安装 smartdns
-install_smartdns
-
-# 下载 smartdns 配置文件
-echo -e "\033[1;34m正在下载 smartdns 配置文件...\033[0m"
-curl -o /etc/smartdns/smartdns.conf https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/smartdns.conf
-if [ $? -ne 0 ]; then
-  echo -e "\033[31m[错误] 配置文件下载失败！\033[0m"
-  exit 1
-fi
-
-# 检测 smartdns 配置文件中的默认 IP
-DEFAULT_IP1="154.12.177.22"
-DEFAULT_IP2="157.20.104.47"
-
-echo -e "\033[1;34m检测到配置文件中的默认 IP 为：\033[0m"
-echo -e "\033[1;33m1. $DEFAULT_IP1\033[0m"
-echo -e "\033[1;33m2. $DEFAULT_IP2\033[0m"
-echo -e "\033[1;34m是否需要修改这些 IP？(y/N):\033[0m"
-read change_ip
-
-if [[ "$change_ip" == "y" || "$change_ip" == "Y" ]]; then
-  echo -e "\033[1;34m请输入第一个 IP 的新值（留空则保留 $DEFAULT_IP1）：\033[0m"
-  read new_ip1
-  if [ -n "$new_ip1" ]; then
-    sed -i "s/$DEFAULT_IP1/$new_ip1/" /etc/smartdns/smartdns.conf
-    echo -e "\033[1;32m已将 $DEFAULT_IP1 替换为 $new_ip1！\033[0m"
-  else
-    echo -e "\033[1;33m保留 $DEFAULT_IP1！\033[0m"
-  fi
-
-  echo -e "\033[1;34m请输入第二个 IP 的新值（留空则保留 $DEFAULT_IP2）：\033[0m"
-  read new_ip2
-  if [ -n "$new_ip2" ]; then
-    sed -i "s/$DEFAULT_IP2/$new_ip2/" /etc/smartdns/smartdns.conf
-    echo -e "\033[1;32m已将 $DEFAULT_IP2 替换为 $new_ip2！\033[0m"
-  else
-    echo -e "\033[1;33m保留 $DEFAULT_IP2！\033[0m"
-  fi
-else
-  echo -e "\033[1;33m保持默认 IP 配置！\033[0m"
-fi
-
-# 调用函数来检查和停止端口占用的服务
-stop_services_using_port_53
-
-# 检查 /etc/resolv.conf 文件是否被锁定，如果已锁定则解锁
-if lsattr /etc/resolv.conf | grep -q 'i'; then
-  echo -e "\033[1;33m文件 /etc/resolv.conf 已被锁定，正在解锁...\033[0m"
-  chattr -i /etc/resolv.conf
-  if [ $? -ne 0 ]; then
-    echo -e "\033[31m[错误] 解锁 /etc/resolv.conf 文件失败！\033[0m"
-    exit 1
-  fi
-fi
-
-# 备份 /etc/resolv.conf 文件
-echo -e "\033[1;34m备份 /etc/resolv.conf 文件...\033[0m"
-cp /etc/resolv.conf /etc/resolv.conf.bak
-if [ $? -ne 0 ]; then
-  echo -e "\033[31m[错误] /etc/resolv.conf 备份失败！\033[0m"
-  exit 1
-fi
-
-# 修改 /etc/resolv.conf 中的 nameserver 为 127.0.0.1
-echo -e "\033[1;34m修改 /etc/resolv.conf 文件中的 nameserver 为 127.0.0.1...\033[0m"
-echo "nameserver 127.0.0.1" > /etc/resolv.conf
-if [ $? -ne 0 ]; then
-  echo -e "\033[31m[错误] 修改 /etc/resolv.conf 文件失败！\033[0m"
-  exit 1
-fi
-
-# 锁定 /etc/resolv.conf 文件
-echo -e "\033[1;34m锁定 /etc/resolv.conf 文件...\033[0m"
-chattr +i /etc/resolv.conf
-if [ $? -ne 0 ]; then
-  echo -e "\033[31m[错误] 锁定 /etc/resolv.conf 文件失败！\033[0m"
-  exit 1
-fi
-
-# 启动 smartdns 服务并设置为开机启动
-echo -e "\033[1;34m启动 smartdns 并设置为开机启动...\033[0m"
-systemctl restart smartdns && systemctl enable smartdns
-if [ $? -ne 0 ]; then
-  echo -e "\033[31m[错误] smartdns 启动失败！\033[0m"
-  exit 1
-fi
-
-echo -e "\033[1;32msmartdns 配置已完成，服务已启动并设置为开机启动！\033[0m"
+    check_and_install_software || continue
+    install_smartdns || continue
+    configure_smartdns || continue
 ;;
 
   2)
@@ -633,7 +787,8 @@ echo -e "\033[1;32msmartdns 配置已完成，服务已启动并设置为开机�
     echo -e "\033[1;34m正在卸载 smartdns 并恢复默认 resolv.conf 配置...\033[0m"
 
     # 卸载 smartdns
-    apt-get purge -y smartdns
+    systemctl disable --now smartdns >/dev/null 2>&1 || true
+    DEBIAN_FRONTEND=noninteractive apt-get purge -y smartdns
     if [ $? -eq 0 ]; then
         echo -e "\033[1;32msmartdns 已成功卸载！\033[0m"
     else
@@ -641,39 +796,17 @@ echo -e "\033[1;32msmartdns 配置已完成，服务已启动并设置为开机�
         exit 1
     fi
 
-    # 恢复默认 resolv.conf 配置
-    RESOLV_FILE="/etc/resolv.conf"
-    RESOLV_BAK="/etc/resolv.conf.bak"
-    if [ -f "$RESOLV_BAK" ]; then
-        echo -e "\033[1;34m正在恢复原始 resolv.conf 配置...\033[0m"
-        sudo chattr -i "$RESOLV_FILE" &> /dev/null  # 解锁 resolv.conf 文件
-        sudo cp "$RESOLV_BAK" "$RESOLV_FILE"
-        sudo chattr +i "$RESOLV_FILE" &> /dev/null  # 锁定配置，防止被覆盖
-        echo -e "\033[1;32m原始 resolv.conf 配置已成功恢复！\033[0m"
-    else
-        echo -e "\033[31m[错误] 找不到备份文件 $RESOLV_BAK，无法恢复默认配置！\033[0m"
-        echo -e "\033[1;33m将 resolv.conf 设置为 Google 公共 DNS（8.8.8.8）...\033[0m"
-        sudo chattr -i "$RESOLV_FILE" &> /dev/null
-        echo -e "nameserver 8.8.8.8" | sudo tee "$RESOLV_FILE" > /dev/null
-        sudo chattr +i "$RESOLV_FILE" &> /dev/null
-        echo -e "\033[1;32m系统 DNS 已设置为 8.8.8.8。\033[0m"
-    fi
-
-    # 重启系统 DNS 服务
-    echo -e "\033[1;34m正在重启系统 DNS 服务...\033[0m"
-    sudo systemctl restart systemd-resolved
-    if [ $? -eq 0 ]; then
-        echo -e "\033[1;32m系统 DNS 服务已成功重启！\033[0m"
-    else
-        echo -e "\033[31m[错误] 系统 DNS 服务重启失败，请检查日志！\033[0m"
-    fi
+    echo -e "\033[1;34m正在恢复安装前的 resolv.conf 和 DNS 服务状态...\033[0m"
+    restore_resolv_conf
+    restore_recorded_service systemd-resolved
+    restore_recorded_service dnsmasq
 
     echo -e "\033[1;32msmartdns 卸载完成，系统 DNS 恢复完成！\033[0m"
     ;;
 
     4)
       # 一键更新全量配置
-      CONFIG_URL="https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/smartdns.conf.sg"
+      CONFIG_URL="${RAW_BASE_URL}/smartdns.conf.sg"
       CONFIG_FILE="/etc/smartdns/smartdns.conf"
       BACKUP_FILE="/etc/smartdns/smartdns.conf.bak"
 
@@ -896,7 +1029,7 @@ echo -e "\033[1;32msmartdns 配置已完成，服务已启动并设置为开机�
 4)
   # 检测流媒体解锁支持情况
   echo "检测流媒体解锁支持情况..."
-  bash <(curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/main/check.sh)
+  curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/main/check.sh | bash
   if [ $? -eq 0 ]; then
     echo "流媒体解锁检测完成！"
   else
@@ -921,7 +1054,7 @@ echo -e "\033[1;32msmartdns 配置已完成，服务已启动并设置为开机�
   echo -e "\033[1;34m检查远程脚本版本...\033[0m"
   
   # 获取远程脚本的版本号
-  REMOTE_VERSION=$(curl -s https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dns-unlock.sh | grep "VERSION=" | cut -d '"' -f 2)
+  REMOTE_VERSION=$(curl -s "${RAW_BASE_URL}/dns-unlock.sh" | grep "VERSION=" | cut -d '"' -f 2)
   
   # 当前脚本的版本号
  CURRENT_VERSION=$(grep 'VERSION=' /root/dns-unlock.sh | cut -d '"' -f 2)
@@ -935,7 +1068,7 @@ echo -e "\033[1;32msmartdns 配置已完成，服务已启动并设置为开机�
     echo -e "\033[1;33m正在下载并更新脚本...\033[0m"
     
     # 下载并替换当前脚本
-    curl -o /root/dns-unlock.sh https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dns-unlock.sh
+    curl -o /root/dns-unlock.sh "${RAW_BASE_URL}/dns-unlock.sh"
     if [ $? -eq 0 ]; then
       echo -e "\033[1;32m脚本已成功更新为版本 $REMOTE_VERSION\033[0m"
       
