@@ -4,7 +4,7 @@
 # 请确保使用 root 权限运行此脚本
 
 # 脚本版本和更新时间
-VERSION="V_1.4.0"
+VERSION="V_1.4.1"
 LAST_UPDATED=$(date +"%Y-%m-%d")
 
 # Fork 后只需修改下面的默认仓库，或在运行时设置 DNS_UNLOCK_REPO/DNS_UNLOCK_BRANCH。
@@ -66,9 +66,57 @@ REGION=$(echo $IP_INFO | jq -r '.region')
 # 执行检查和创建符号链接的操作
 create_symlink
 
+ensure_lsof() {
+  if command -v lsof >/dev/null 2>&1; then
+    return 0
+  fi
+
+  echo -e "\033[1;33m检测到 lsof 未安装，正在自动安装...\033[0m"
+  if ! apt-get update || ! DEBIAN_FRONTEND=noninteractive apt-get install -y lsof; then
+    echo -e "\033[31m[错误] lsof 安装失败，请检查网络或系统软件源。\033[0m"
+    return 1
+  fi
+
+  if ! command -v lsof >/dev/null 2>&1; then
+    echo -e "\033[31m[错误] lsof 安装完成后仍无法调用，请手动检查。\033[0m"
+    return 1
+  fi
+
+  echo -e "\033[1;32mlsof 安装成功，正在重新检查端口...\033[0m"
+}
+
+# 只报告端口占用情况，不停止服务或终止进程。
+check_port_usage() {
+  local port="$1"
+  local tcp_output udp_output
+
+  ensure_lsof || return 1
+  echo -e "\033[1;34m检查端口 $port 的占用情况...\033[0m"
+
+  tcp_output=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)
+  udp_output=$(lsof -nP -iUDP:"$port" 2>/dev/null | \
+    awk -v port="$port" 'NR == 1 {header=$0; next} $9 !~ /->/ && $9 ~ (":" port "$") {if (!shown) {print header; shown=1}; print}' || true)
+
+  if [ -z "$tcp_output" ] && [ -z "$udp_output" ]; then
+    echo -e "\033[1;32m端口 $port 未被占用。\033[0m"
+    return 0
+  fi
+
+  echo -e "\033[1;33m端口 $port 被以下进程占用：\033[0m"
+  if [ -n "$tcp_output" ]; then
+    echo -e "\033[1;36m[TCP 监听]\033[0m"
+    printf '%s\n' "$tcp_output"
+  fi
+  if [ -n "$udp_output" ]; then
+    echo -e "\033[1;36m[UDP 监听]\033[0m"
+    printf '%s\n' "$udp_output"
+  fi
+}
+
 # 公共函数：检查端口占用并释放
 check_and_release_port() {
   local port=$1
+  ensure_lsof || return 1
   echo -e "\033[1;34m检查端口 $port 的占用情况...\033[0m"
 
   # 检查端口是否被占用
@@ -1039,7 +1087,7 @@ case $main_choice in
 
 5)
   # 检查系统端口 53 占用情况
-  check_and_release_port 53
+  check_port_usage 53
   ;;
 
 6)
