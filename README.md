@@ -17,7 +17,17 @@
 1. 下载并运行以下脚本：
    ```bash
    wget https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dns-unlock.sh && bash dns-unlock.sh
+   ```
 
+### Fork 后使用自己的配置
+
+脚本中的配置下载和自更新地址统一由 `DNS_UNLOCK_REPO` 与 `DNS_UNLOCK_BRANCH` 控制。Fork 后可直接修改脚本顶部的默认仓库，也可以这样运行：
+
+```bash
+DNS_UNLOCK_REPO="你的用户名/DNS-Alice-Unlock" DNS_UNLOCK_BRANCH="main" bash dns-unlock.sh
+```
+
+这样菜单 `2-1` 下载的是你 Fork 中的 `smartdns.conf`，菜单 `7` 也会从你的 Fork 更新脚本。
 
 ---
 
@@ -38,8 +48,9 @@
 
 ### 解锁方式 1-2：DNS 分流模式（smartdns）
 1. 在脚本菜单中选择 `2-1`。
-2. 按照提示是否替换为个人解锁DNSIP，IP1/2可同一个；
-3. 脚本将自动安装并配置 `smartdns`，实现多媒体流量的智能分流。
+2. 按照提示选择是否替换 HK、SG 解锁 DNS；两者可填写同一个有效 IPv4 地址。
+3. 脚本会根据 VPS 架构安装 SmartDNS 官方最新稳定版本，并在替换配置前自动备份。
+4. 只有 SmartDNS 成功启动并监听 53 端口后，脚本才会把系统 DNS 指向 `127.0.0.1`。
    - **适用场景**：优化流媒体（如 Netflix、Disney等）访问体验，确保内容加载更快，解锁区域内容。
 
 ---
