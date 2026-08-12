@@ -15,19 +15,22 @@
 
 ### 步骤 2: 运行一键分流脚本
 1. 下载并运行以下脚本：
+
    ```bash
-   wget https://raw.githubusercontent.com/Jimmyzxk/DNS-Alice-Unlock/refs/heads/main/dns-unlock.sh && bash dns-unlock.sh
+   wget -O /root/dns-unlock.sh https://raw.githubusercontent.com/zbklk/DNS-Alice-Unlock/main/dns-unlock.sh && chmod +x /root/dns-unlock.sh && /root/dns-unlock.sh
    ```
 
-### Fork 后使用自己的配置
+安装完成后，可以直接运行 `ddns` 再次进入管理菜单。
 
-脚本中的配置下载和自更新地址统一由 `DNS_UNLOCK_REPO` 与 `DNS_UNLOCK_BRANCH` 控制。Fork 后可直接修改脚本顶部的默认仓库，也可以这样运行：
+### 使用其他 Fork 或分支
+
+本版本默认从 `zbklk/DNS-Alice-Unlock` 下载配置和更新脚本。如需临时使用其他 Fork 或分支，可以这样运行：
 
 ```bash
-DNS_UNLOCK_REPO="你的用户名/DNS-Alice-Unlock" DNS_UNLOCK_BRANCH="main" bash dns-unlock.sh
+DNS_UNLOCK_REPO="其他用户名/DNS-Alice-Unlock" DNS_UNLOCK_BRANCH="main" /root/dns-unlock.sh
 ```
 
-这样菜单 `2-1` 下载的是你 Fork 中的 `smartdns.conf`，菜单 `7` 也会从你的 Fork 更新脚本。
+菜单 `2-1` 将从指定仓库下载 `smartdns.conf`，菜单 `7` 也会从同一仓库更新脚本。
 
 ---
 
