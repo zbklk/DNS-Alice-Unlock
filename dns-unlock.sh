@@ -8,7 +8,7 @@ VERSION="V_1.4.0"
 LAST_UPDATED=$(date +"%Y-%m-%d")
 
 # Fork 后只需修改下面的默认仓库，或在运行时设置 DNS_UNLOCK_REPO/DNS_UNLOCK_BRANCH。
-REPO_SLUG="${DNS_UNLOCK_REPO:-Jimmyzxk/DNS-Alice-Unlock}"
+REPO_SLUG="${DNS_UNLOCK_REPO:-zbklk/DNS-Alice-Unlock}"
 REPO_BRANCH="${DNS_UNLOCK_BRANCH:-main}"
 RAW_BASE_URL="https://raw.githubusercontent.com/${REPO_SLUG}/${REPO_BRANCH}"
 SMARTDNS_CONFIG_FILE="/etc/smartdns/smartdns.conf"
