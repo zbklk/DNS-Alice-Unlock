@@ -4,7 +4,7 @@
 # 请确保使用 root 权限运行此脚本
 
 # 脚本版本和更新时间
-VERSION="V_1.4.1"
+VERSION="V_1.4.2"
 LAST_UPDATED=$(date +"%Y-%m-%d")
 
 # Fork 后只需修改下面的默认仓库，或在运行时设置 DNS_UNLOCK_REPO/DNS_UNLOCK_BRANCH。
@@ -13,6 +13,7 @@ REPO_BRANCH="${DNS_UNLOCK_BRANCH:-main}"
 RAW_BASE_URL="https://raw.githubusercontent.com/${REPO_SLUG}/${REPO_BRANCH}"
 SMARTDNS_CONFIG_FILE="/etc/smartdns/smartdns.conf"
 SMARTDNS_STATE_DIR="/var/lib/dns-alice-unlock"
+UNLOCK_TEST_URL="https://unlock.icmp.ing/scripts/test.sh"
 
 # 检查是否以 root 身份运行6
 if [ "$EUID" -ne 0 ]; then
@@ -65,6 +66,34 @@ REGION=$(echo $IP_INFO | jq -r '.region')
 
 # 执行检查和创建符号链接的操作
 create_symlink
+
+run_unlock_test() {
+  local installer exit_code
+
+  installer=$(mktemp /tmp/unlock-test.XXXXXX.sh) || {
+    echo -e "\033[31m[错误] 无法创建流媒体检测临时文件。\033[0m"
+    return 1
+  }
+
+  echo -e "\033[1;34m正在下载快速流媒体检测脚本...\033[0m"
+  if ! curl --fail --location --silent --show-error --retry 3 \
+    --connect-timeout 10 --max-time 60 "$UNLOCK_TEST_URL" -o "$installer"; then
+    echo -e "\033[31m[错误] 检测脚本下载失败，请检查网络或脚本地址。\033[0m"
+    rm -f "$installer"
+    return 1
+  fi
+
+  if [ ! -s "$installer" ] || ! head -n 1 "$installer" | grep -q '^#!'; then
+    echo -e "\033[31m[错误] 下载内容不是有效的 Shell 脚本，已停止执行。\033[0m"
+    rm -f "$installer"
+    return 1
+  fi
+
+  bash "$installer"
+  exit_code=$?
+  rm -f "$installer"
+  return "$exit_code"
+}
 
 ensure_lsof() {
   if command -v lsof >/dev/null 2>&1; then
@@ -1076,12 +1105,11 @@ case $main_choice in
 
 4)
   # 检测流媒体解锁支持情况
-  echo "检测流媒体解锁支持情况..."
-  curl -L -s https://raw.githubusercontent.com/1-stream/RegionRestrictionCheck/main/check.sh | bash
-  if [ $? -eq 0 ]; then
-    echo "流媒体解锁检测完成！"
+  echo -e "\033[1;34m检测流媒体解锁支持情况...\033[0m"
+  if run_unlock_test; then
+    echo -e "\033[1;32m流媒体解锁检测完成！\033[0m"
   else
-    echo "流媒体解锁检测失败，请检查网络连接或脚本 URL！"
+    echo -e "\033[31m流媒体解锁检测失败，请查看上方错误信息。\033[0m"
   fi
   ;;
 

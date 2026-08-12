@@ -66,4 +66,9 @@ DNS_UNLOCK_REPO="其他用户名/DNS-Alice-Unlock" DNS_UNLOCK_BRANCH="main" /roo
 
 ---
 
+### 流媒体解锁检测
+
+主菜单选择 `4` 后，脚本会从 `https://unlock.icmp.ing/scripts/test.sh` 下载并运行快速检测工具。该工具会在 VPS 的 `/usr/bin/unlock-test` 安装检测程序。
+
+---
 
