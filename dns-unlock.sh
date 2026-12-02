@@ -4,8 +4,8 @@
 # 请确保使用 root 权限运行此脚本
 
 # 脚本版本和更新时间
-VERSION="V_1.4.2"
-LAST_UPDATED=$(date +"%Y-%m-%d")
+VERSION="V_1.5.0"
+LAST_UPDATED="2026-12-02"
 
 # Fork 后只需修改下面的默认仓库，或在运行时设置 DNS_UNLOCK_REPO/DNS_UNLOCK_BRANCH。
 REPO_SLUG="${DNS_UNLOCK_REPO:-zbklk/DNS-Alice-Unlock}"
@@ -59,7 +59,7 @@ create_symlink() {
 }
 
 # 获取当前外部IP地址和所属地区
-IP_INFO=$(curl -s http://ipinfo.io/json)
+IP_INFO=$(curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 5 --max-time 10 https://ipinfo.io/json 2>/dev/null || printf '{}')
 IP_ADDRESS=$(echo $IP_INFO | jq -r '.ip')
 REGION=$(echo $IP_INFO | jq -r '.region')
 
@@ -76,7 +76,7 @@ run_unlock_test() {
   }
 
   echo -e "\033[1;34m正在下载快速流媒体检测脚本...\033[0m"
-  if ! curl --fail --location --silent --show-error --retry 3 \
+  if ! curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 3 \
     --connect-timeout 10 --max-time 60 "$UNLOCK_TEST_URL" -o "$installer"; then
     echo -e "\033[31m[错误] 检测脚本下载失败，请检查网络或脚本地址。\033[0m"
     rm -f "$installer"
@@ -384,9 +384,10 @@ check_and_install_software() {
 }
 
 install_smartdns() {
-  local dpkg_arch release_arch metadata deb_url temp_deb
+  local dpkg_arch release_arch metadata deb_url temp_deb old_version new_version rc=0
+  local mode="${1:-install}"
 
-  if command -v smartdns >/dev/null 2>&1; then
+  if [ "$mode" != upgrade ] && command -v smartdns >/dev/null 2>&1; then
     echo -e "\033[1;32mSmartDNS 已安装：$(smartdns -v 2>/dev/null | head -n 1)\033[0m"
     return 0
   fi
@@ -412,7 +413,7 @@ install_smartdns() {
   }
 
   echo -e "\033[1;34m正在查询 SmartDNS 官方最新稳定版本（架构：$dpkg_arch）...\033[0m"
-  if curl --fail --location --silent --show-error --retry 3 \
+  if curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 3 \
     --connect-timeout 10 --max-time 60 \
     "https://api.github.com/repos/pymumu/smartdns/releases/latest" -o "$metadata"; then
     deb_url=$(jq -r --arg arch "$release_arch" \
@@ -421,17 +422,31 @@ install_smartdns() {
   fi
 
   if [ -n "$deb_url" ] && [ "$deb_url" != "null" ] && \
-    curl --fail --location --show-error --retry 3 \
+    curl --proto '=https' --proto-redir '=https' --fail --location --show-error --retry 3 \
       --connect-timeout 10 --max-time 300 "$deb_url" -o "$temp_deb" && \
     dpkg-deb --info "$temp_deb" >/dev/null 2>&1; then
-    echo -e "\033[1;34m正在安装官方最新 SmartDNS 软件包...\033[0m"
-    DEBIAN_FRONTEND=noninteractive apt-get install -y "$temp_deb"
+    if [ "$(dpkg-deb -f "$temp_deb" Package)" != smartdns ] || [ "$(dpkg-deb -f "$temp_deb" Architecture)" != "$dpkg_arch" ]; then
+      echo "[ERROR] 安装包名称或架构不匹配。"
+      rm -f "$metadata" "$temp_deb"; return 1
+    fi
+    old_version=$(dpkg-query -W -f='${Version}' smartdns 2>/dev/null || true)
+    new_version=$(dpkg-deb -f "$temp_deb" Version)
+    if [ -n "$old_version" ] && ! dpkg --compare-versions "$new_version" gt "$old_version"; then
+      echo "[INFO] 当前软件包 $old_version 不低于官方包 $new_version，未降级。"
+      rm -f "$metadata" "$temp_deb"; return 0
+    fi
+    echo "[INFO] 正在安装官方 SmartDNS 软件包 $new_version ..."
+    DEBIAN_FRONTEND=noninteractive apt-get install --no-remove -y -o Dpkg::Options::=--force-confold "$temp_deb" || rc=$?
+  elif [ "$mode" = upgrade ]; then
+    echo "[ERROR] 无法下载匹配的官方包，未尝试降级或替换。"
+    rc=1
   else
-    echo -e "\033[1;33m未能获取匹配的官方安装包，改用系统软件源...\033[0m"
-    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y smartdns
+    echo "[INFO] 未能获取匹配的官方安装包，改用系统软件源。"
+    (apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y smartdns) || rc=$?
   fi
 
   rm -f "$metadata" "$temp_deb"
+  [ "$rc" -eq 0 ] || return "$rc"
 
   if ! command -v smartdns >/dev/null 2>&1; then
     echo -e "\033[31m[错误] SmartDNS 安装失败，请检查网络和系统软件源。\033[0m"
@@ -456,112 +471,210 @@ is_valid_ipv4() {
   done
 }
 
-download_smartdns_config() {
-  local destination="$1"
-  curl --fail --location --show-error --retry 3 \
-    --connect-timeout 10 --max-time 60 \
-    "${RAW_BASE_URL}/smartdns.conf" -o "$destination" && [ -s "$destination" ]
-}
-
-rollback_smartdns_config() {
-  local backup_file="$1"
-  systemctl stop smartdns >/dev/null 2>&1 || true
-  if [ -n "$backup_file" ] && [ -f "$backup_file" ]; then
-    cp -a "$backup_file" "$SMARTDNS_CONFIG_FILE"
-    systemctl restart smartdns >/dev/null 2>&1 || true
-  else
-    rm -f "$SMARTDNS_CONFIG_FILE"
+# SmartDNS V1.5.0: configuration downloads, address validation and transactional updates.
+smartdns_requirements() {
+  local missing=() cmd pkg
+  for cmd in python3 dig flock lsof; do
+    command -v "$cmd" >/dev/null 2>&1 && continue
+    case "$cmd" in dig) pkg=dnsutils;; flock) pkg=util-linux;; *) pkg="$cmd";; esac
+    missing+=("$pkg")
+  done
+  if (("${#missing[@]}")); then
+    apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" || return 1
   fi
+  for cmd in python3 dig flock lsof; do command -v "$cmd" >/dev/null || return 1; done
 }
 
-configure_smartdns() {
-  local candidate backup_file change_ip new_ip1 new_ip2
-  local default_ip1="154.12.177.22"
-  local default_ip2="157.20.104.47"
+smartdns_download() {
+  local file="$1" destination="$2"
+  case "$file" in smartdns.conf|smartdns.conf.sg) ;; *) return 1;; esac
+  curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --retry 3 \
+    --connect-timeout 10 --max-time 60 "$RAW_BASE_URL/$file" -o "$destination" &&
+    [ -s "$destination" ]
+}
 
+# Use the existing config as the base on updates: keep local bind, custom rules and upstreams.
+# New domains are appended; existing nameserver decisions are never silently changed.
+smartdns_prepare() {
+  python3 - "$@" <<'PY'
+import sys, re, ipaddress, pathlib
+template, existing, output, hk, sg = sys.argv[1:]
+def read(p):
+    return pathlib.Path(p).read_text(encoding='utf-8').splitlines()
+incoming=read(template)
+def tokens(line):
+    return line.split('#',1)[0].split()
+def rule(line):
+    t=tokens(line)
+    if len(t)==2 and t[0]=='nameserver':
+        m=re.fullmatch(r'/([^/]+)/([^/\s]+)',t[1])
+        if m: return m.groups()
+def groups(line):
+    t=tokens(line)
+    if t and t[0] in ('server','server-tcp','server-tls','server-https','server-quic','server-http3','server-h3'):
+        return [t[i+1] for i,v in enumerate(t[:-1]) if v in ('-group','-g')]
+    return []
+if not any(tokens(l)[:1]==['bind'] for l in incoming):
+    sys.exit('Invalid template: missing bind')
+new_rules=[rule(l) for l in incoming if rule(l)]
+if len({d for d,g in new_rules})<150 or not all(g in ('hk','sg') and re.fullmatch(r'[A-Za-z0-9.-]+',d) for d,g in new_rules):
+    sys.exit('Invalid template: incomplete or unexpected DNS rules')
+if not all(any(g in groups(l) for l in incoming) for g in ('hk','sg')):
+    sys.exit('Invalid template: missing upstream groups')
+base=read(existing) if existing!='-' else incoming[:]
+if existing!='-':
+    known={d.lower() for l in base if rule(l) for d,g in [rule(l)]}
+    extra=[]
+    for d,g in new_rules:
+        if d.lower() not in known:
+            extra.append(f'nameserver /{d}/{g}')
+            known.add(d.lower())
+    if extra: base+=['','# Synced DNS rules (existing choices retained)']+extra
+    for g in ('hk','sg'):
+        if not any(g in groups(l) for l in base):
+            if (hk if g=='hk' else sg).strip()=='':
+                sys.exit(f'Existing config has no {g} upstream; explicitly supply its address')
+for group,raw in (('hk',hk),('sg',sg)):
+    if not raw.strip(): continue
+    addresses=[]
+    for value in re.split(r'[\s,]+',raw.strip()):
+        ip=ipaddress.ip_address(value)
+        if ip.is_unspecified or ip.is_loopback or ip.is_multicast or getattr(ip,'scope_id',None):
+            sys.exit('Invalid or local upstream: '+value)
+        endpoint=f'[{ip}]:53' if ip.version==6 else str(ip)
+        if endpoint not in addresses: addresses.append(endpoint)
+    if not addresses or len(addresses)>8: sys.exit('Supply 1-8 upstream IPs per group')
+    for l in base:
+        gs=groups(l)
+        if group in gs and len(set(gs))>1:
+            sys.exit('Multi-group custom server must be edited manually')
+    base=[l for l in base if group not in groups(l)]
+    base.extend(f'server {addr} -group {group} -exclude-default-group' for addr in addresses)
+pathlib.Path(output).write_text('\n'.join(base)+'\n',encoding='utf-8')
+PY
+}
+
+smartdns_probe() {
+  local result
+  systemctl is-active --quiet smartdns || return 1
+  result=$(dig @127.0.0.1 example.com A +time=3 +tries=2 +noall +comments +answer 2>/dev/null) || return 1
+  grep -q 'status: NOERROR' <<< "$result" && grep -Eq '[[:space:]]IN[[:space:]]+A[[:space:]]' <<< "$result"
+}
+
+# Snapshot all touched service/resolver state; restore it on a configuration failure.
+configure_smartdns() (
+  local mode="${1:-install}" template="smartdns.conf" work prior="-"
+  local hk sg svc attr="" committed=0 mutated=0
+  local config="$SMARTDNS_CONFIG_FILE" resolver="/etc/resolv.conf"
+  [ "$mode" != full ] || template="smartdns.conf.sg"
+  smartdns_requirements || return 1
   mkdir -p /etc/smartdns/cache "$SMARTDNS_STATE_DIR" || return 1
-  candidate=$(mktemp /tmp/smartdns.conf.XXXXXX) || return 1
-
-  echo -e "\033[1;34m正在从 ${REPO_SLUG}@${REPO_BRANCH} 下载 SmartDNS 配置...\033[0m"
-  if ! download_smartdns_config "$candidate"; then
-    echo -e "\033[31m[错误] 配置文件下载失败，现有配置未改动。\033[0m"
-    rm -f "$candidate"
-    return 1
-  fi
-
-  if ! grep -qE '^[[:space:]]*bind[[:space:]]' "$candidate" || \
-     ! grep -qE '^[[:space:]]*server[[:space:]]' "$candidate"; then
-    echo -e "\033[31m[错误] 下载的文件不像有效的 SmartDNS 配置，现有配置未改动。\033[0m"
-    rm -f "$candidate"
-    return 1
-  fi
-
-  echo -e "\033[1;34m默认解锁 DNS：HK=$default_ip1，SG=$default_ip2\033[0m"
-  echo -e "\033[1;34m是否替换为你自己的解锁 DNS？[y/N]\033[0m"
-  read -r change_ip
-  if [[ "$change_ip" =~ ^[Yy]$ ]]; then
-    echo -e "\033[1;34m请输入 HK 解锁 DNS IPv4（留空保留 $default_ip1）：\033[0m"
-    read -r new_ip1
-    if [ -n "$new_ip1" ]; then
-      if ! is_valid_ipv4 "$new_ip1"; then
-        echo -e "\033[31m[错误] HK DNS 不是有效 IPv4，现有配置未改动。\033[0m"
-        rm -f "$candidate"
-        return 1
+  exec 8>/run/lock/dns-alice-smartdns.lock || return 1
+  flock -n 8 || { echo "[ERROR] 另一个 SmartDNS 操作正在运行。"; return 1; }
+  work=$(mktemp -d /tmp/dns-alice-smartdns.XXXXXX) || return 1
+  chmod 700 "$work"
+  restore_transaction() {
+    local rc=$? s
+    trap - EXIT INT TERM
+    if (( mutated && ! committed )); then
+      echo "[ERROR] 配置失败，尝试恢复原配置、解析器和服务状态。"
+      systemctl stop smartdns >/dev/null 2>&1 || true
+      if [ -f "$work/old.conf" ]; then cp -a "$work/old.conf" "$config" || echo "[ERROR] 配置恢复失败"; else rm -f "$config"; fi
+      if [ -e "$work/resolv" ] || [ -L "$work/resolv" ]; then
+        chattr -i "$resolver" >/dev/null 2>&1 || true
+        rm -f "$resolver" && cp -a "$work/resolv" "$resolver" || echo "[ERROR] resolv.conf 恢复失败"
+        if [[ "$attr" == *i* ]]; then chattr +i "$resolver" || true; fi
       fi
-      sed -i "s/${default_ip1//./\\.}/$new_ip1/g" "$candidate"
+      for s in smartdns dnsmasq systemd-resolved; do
+        if grep -qx enabled "$work/$s.state"; then systemctl enable "$s" >/dev/null 2>&1 || true
+        elif grep -qx disabled "$work/$s.state"; then systemctl disable "$s" >/dev/null 2>&1 || true; fi
+        if grep -qx active "$work/$s.state"; then systemctl start "$s" || echo "[ERROR] $s 未恢复启动"; fi
+      done
     fi
-
-    echo -e "\033[1;34m请输入 SG 解锁 DNS IPv4（留空保留 $default_ip2）：\033[0m"
-    read -r new_ip2
-    if [ -n "$new_ip2" ]; then
-      if ! is_valid_ipv4 "$new_ip2"; then
-        echo -e "\033[31m[错误] SG DNS 不是有效 IPv4，现有配置未改动。\033[0m"
-        rm -f "$candidate"
-        return 1
-      fi
-      sed -i "s/${default_ip2//./\\.}/$new_ip2/g" "$candidate"
-    fi
-  fi
-
-  if ! check_port_53_is_manageable; then
-    rm -f "$candidate"
-    return 1
-  fi
-
-  if [ -f "$SMARTDNS_CONFIG_FILE" ]; then
-    backup_file="${SMARTDNS_CONFIG_FILE}.bak.$(date +%Y%m%d-%H%M%S)"
-    cp -a "$SMARTDNS_CONFIG_FILE" "$backup_file" || {
-      rm -f "$candidate"
-      return 1
-    }
-  fi
-
-  install -m 0644 "$candidate" "${SMARTDNS_CONFIG_FILE}.new" || {
-    rm -f "$candidate"
-    return 1
+    rm -rf "$work"
+    exit "$rc"
   }
-  rm -f "$candidate"
-  mv "${SMARTDNS_CONFIG_FILE}.new" "$SMARTDNS_CONFIG_FILE"
+  trap restore_transaction EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if [ -L "$config" ]; then echo "[ERROR] 配置为符号链接，请人工处理。"; return 1; fi
+  if [ -f "$config" ] && [ "$mode" != install ]; then prior="$config"
+  elif [ -f "$config" ] && grep -qE '^[[:space:]]*nameserver[[:space:]]' "$config"; then prior="$config"; fi
+  if [ "$mode" != install ] && [ "$prior" = "-" ]; then echo "[ERROR] 未发现现有配置，请先安装。"; return 1; fi
+  if [ "$mode" = upstream ]; then
+    # Only change upstreams: use a valid template for validation but skip appending template rules.
+    template="smartdns.conf"
+  fi
+  smartdns_download "$template" "$work/template" || { echo "[ERROR] 下载失败，现有配置未修改。"; return 1; }
+  if [ "$mode" = upstream ]; then
+    echo "[INFO] 此操作保留现有规则和监听设置，并补齐精简配置缺失的规则。"
+  fi
+  echo "[INFO] HK/SG 可填写 IPv4、IPv6 或多个以空格/逗号分隔的 IP；留空保留现有上游（新安装使用默认值）。"
+  read -r -p "HK DNS: " hk || return 1
+  read -r -p "SG DNS: " sg || return 1
+  smartdns_prepare "$work/template" "$prior" "$work/candidate" "$hk" "$sg" || { echo "[ERROR] 配置验证失败，未修改系统。"; return 1; }
+  check_port_53_is_manageable || return 1
+  [ "$mode" = install ] || systemctl is-active --quiet smartdns || { echo "[ERROR] SmartDNS 未运行，请先启动或重新安装。"; return 1; }
+  if [ -f "$config" ]; then
+    cp -a "$config" "$work/old.conf" || return 1
+    cp -a "$config" "$(mktemp "$config.bak.XXXXXXXX")" || return 1
+  fi
+  if [ -e "$resolver" ] || [ -L "$resolver" ]; then cp -a "$resolver" "$work/resolv" || return 1; else echo "[ERROR] 缺少 resolv.conf"; return 1; fi
+  if [ ! -L "$resolver" ]; then attr=$(lsattr -d "$resolver" 2>/dev/null | awk '{print $1}'); fi
+  for svc in smartdns dnsmasq systemd-resolved; do
+    { systemctl is-enabled "$svc" 2>/dev/null || true; systemctl is-active "$svc" 2>/dev/null || true; } > "$work/$svc.state"
+  done
+  if [ "$mode" = install ]; then backup_resolv_conf_once || return 1; fi
+  mutated=1
+  if [ "$mode" = install ]; then stop_services_using_port_53 || return 1; fi
+  install -m 0644 "$work/candidate" "$config.new" && mv -f "$config.new" "$config" || return 1
+  systemctl restart smartdns || { journalctl -u smartdns -n 20 --no-pager || true; return 1; }
+  sleep 2
+  smartdns_probe || { echo "[ERROR] 本机 DNS 查询验证失败。"; return 1; }
+  if [ "$mode" = install ]; then
+    systemctl enable smartdns || return 1
+    use_smartdns_as_system_resolver || return 1
+  fi
+  committed=1
+  echo "[OK] SmartDNS 配置完成。原有上游、规则及自定义设置已尽量保留。"
+  echo "[INFO] 如提供远程 DNS，请限制防火墙来源；不要开放公共递归解析。"
+)
 
-  if ! stop_services_using_port_53; then
-    rollback_smartdns_config "$backup_file"
+upgrade_smartdns_core() (
+  local backup rc=0
+  command -v smartdns >/dev/null || { echo "[ERROR] 请先安装 SmartDNS。"; return 1; }
+  systemctl is-active --quiet smartdns || { echo "[ERROR] 请先确认 SmartDNS 正常运行。"; return 1; }
+  smartdns_requirements || return 1
+  exec 8>/run/lock/dns-alice-smartdns.lock || return 1
+  flock -n 8 || return 1
+  backup=$(mktemp "$SMARTDNS_CONFIG_FILE.core-backup.XXXXXXXX") || return 1
+  cp -a "$SMARTDNS_CONFIG_FILE" "$backup" || return 1
+  echo "[INFO] 当前核心：$(smartdns -v 2>&1 | head -n 1)"
+  install_smartdns upgrade || rc=$?
+  cp -a "$backup" "$SMARTDNS_CONFIG_FILE" || { echo "[ERROR] 请从 $backup 手动恢复"; return 1; }
+  if ! systemctl restart smartdns || ! smartdns_probe; then
+    echo "[ERROR] 核心升级后服务验证失败，配置已恢复：$backup；软件包版本未自动回滚。"
+    journalctl -u smartdns -n 30 --no-pager || true
     return 1
   fi
-  if ! systemctl enable --now smartdns; then
-    echo -e "\033[31m[错误] SmartDNS 启动失败，正在恢复上一份配置...\033[0m"
-    rollback_smartdns_config "$backup_file"
-    journalctl -u smartdns -n 20 --no-pager 2>/dev/null || true
-    return 1
-  fi
+  [ "$rc" -eq 0 ] || { echo "[ERROR] 软件包更新未成功，原配置仍保留。"; return "$rc"; }
+  echo "[OK] 核心：$(smartdns -v 2>&1 | head -n 1)"
+)
 
-  if ! show_port_53_listeners | grep -q smartdns; then
-    echo -e "\033[31m[错误] SmartDNS 未监听 53 端口，系统 DNS 未修改。\033[0m"
-    rollback_smartdns_config "$backup_file"
-    return 1
+update_management_script() {
+  local candidate remote
+  candidate=$(mktemp /root/.dns-unlock.XXXXXX) || return 1
+  if ! curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+    "$RAW_BASE_URL/dns-unlock.sh" -o "$candidate" || ! bash -n "$candidate"; then
+    rm -f "$candidate"; echo "[ERROR] 下载或语法校验失败，原脚本未修改。"; return 1
   fi
-
-  use_smartdns_as_system_resolver || return 1
-  echo -e "\033[1;32mSmartDNS 配置完成并已监听 53 端口。\033[0m"
+  remote=$(sed -n 's/^VERSION="\(V_[0-9][0-9.]*\)"$/\1/p' "$candidate")
+  if [[ ! "$remote" =~ ^V_[0-9]+\.[0-9]+\.[0-9]+$ ]]; then rm -f "$candidate"; return 1; fi
+  if [ "$remote" = "$VERSION" ] || [ "$(printf '%s\n' "$remote" "$VERSION" | sort -V | tail -1)" != "$remote" ]; then
+    rm -f "$candidate"; echo "[INFO] 当前版本不低于远端。"; return 0
+  fi
+  cp -a "$SCRIPT_PATH" "$SCRIPT_PATH.bak" && chmod 755 "$candidate" && mv -f "$candidate" "$SCRIPT_PATH" || { rm -f "$candidate"; return 1; }
+  echo "[OK] 已更新至 $remote"; exec bash "$SCRIPT_PATH"
 }
 
 # 显示标题和备注
@@ -836,16 +949,21 @@ case $main_choice in
   echo -e "\033[1;36m1.\033[0m \033[1;32m安装并配置 smartdns 分流\033[0m"
   echo -e "\033[1;36m2.\033[0m \033[1;32m重启 smartdns 服务\033[0m"
   echo -e "\033[1;36m3.\033[0m \033[1;32m卸载 smartdns 并恢复默认 resolv.conf 配置\033[0m"
-  echo -e "\033[1;36m4.\033[0m \033[1;32m一键更新全量配置\033[0m"
+  echo -e "\033[1;36m4.\033[0m \033[1;32m一键更新全量配置（保留上游）\033[0m"
+  echo "5. 修改 HK/SG 上游 DNS（IPv4 / IPv6 / 双栈）"
+  echo "6. 更新 SmartDNS 核心"
+  echo "7. 查看运行状态及本机 DNS 测试"
   echo -e "\033[1;36m0.\033[0m \033[1;31m退出脚本\033[0m"
-  echo -e "\n\033[1;33m请输入数字 (0-4):\033[0m"
-  read smartdns_choice
+  echo -e "\n\033[1;33m请输入数字 (0-7):\033[0m"
+  read -r smartdns_choice || break
 
   case $smartdns_choice in
   1)
     check_and_install_software || continue
+    smartdns_requirements || continue
+    check_port_53_is_manageable || continue
     install_smartdns || continue
-    configure_smartdns || continue
+    configure_smartdns install || continue
 ;;
 
   2)
@@ -882,64 +1000,17 @@ case $main_choice in
     ;;
 
     4)
-      # 一键更新全量配置
-      CONFIG_URL="${RAW_BASE_URL}/smartdns.conf.sg"
-      CONFIG_FILE="/etc/smartdns/smartdns.conf"
-      BACKUP_FILE="/etc/smartdns/smartdns.conf.bak"
-
-      echo "正在下载最新的 SmartDNS 配置文件..."
-      curl -o /tmp/smartdns.conf.sg $CONFIG_URL
-      if [ $? -ne 0 ]; then
-        echo -e "\033[31m[错误] 配置文件下载失败！请检查网络连接。\033[0m"
-        continue
-      fi
-
-      echo "检测到配置文件中可能需要更换的 IP：157.20.104.47"
-      echo -e "\033[1;34m是否需要替换为其他 IP 地址？[y/N]\033[0m"
-      read replace_choice
-      if [[ "$replace_choice" =~ ^[Yy]$ ]]; then
-        echo -e "\033[1;34m请输入新的 IP 地址：\033[0m"
-        read new_ip
-        sed -i "s/157\.20\.104\.47/$new_ip/g" /tmp/smartdns.conf.sg
-        echo -e "\033[1;32m已将 157.20.104.47 替换为 $new_ip\033[0m"
-      fi
-
-      # 检测是否存在默认配置文件
-      if [ -f $CONFIG_FILE ]; then
-        echo "备份当前的 SmartDNS 配置文件..."
-        cp $CONFIG_FILE $BACKUP_FILE
-        if [ $? -ne 0 ]; then
-          echo -e "\033[31m[错误] 配置文件备份失败！\033[0m"
-          continue
-        fi
-      else
-        echo -e "\033[1;33m未检测到默认配置文件，跳过备份。\033[0m"
-      fi
-
-      # 替换 SmartDNS 配置文件
-      echo "替换 SmartDNS 配置文件..."
-      if [ ! -d "/etc/smartdns" ]; then
-      echo "目标目录 /etc/smartdns 不存在，正在创建..."
-      mkdir -p /etc/smartdns
-      if [ $? -ne 0 ]; then
-        echo -e "\033[31m[错误] 目标目录创建失败！\033[0m"
-        continue
-       fi
-       fi
-
-      mv /tmp/smartdns.conf.sg $CONFIG_FILE
-      if [ $? -ne 0 ]; then
-      echo -e "\033[31m[错误] 配置文件替换失败！\033[0m"
-      continue
-      fi
-
-      echo "重启 SmartDNS 服务..."
-      systemctl restart smartdns
-      if [ $? -ne 0 ]; then
-        echo -e "\033[31m[错误] SmartDNS 服务重启失败！\033[0m"
-      else
-        echo -e "\033[1;32mSmartDNS 配置已更新并成功重启服务！\033[0m"
-      fi
+      configure_smartdns full || continue
+      ;;
+    5)
+      configure_smartdns upstream || continue
+      ;;
+    6)
+      upgrade_smartdns_core || continue
+      ;;
+    7)
+      systemctl status smartdns --no-pager || true
+      if smartdns_requirements && smartdns_probe; then echo "[OK] 本机 DNS 查询成功"; else echo "[ERROR] 本机 DNS 查询失败"; fi
       ;;
 
     0)
@@ -1126,43 +1197,9 @@ case $main_choice in
   ;;
 
 7)
-  # 更新脚本
-  echo -e "\033[1;34m检查远程脚本版本...\033[0m"
-  
-  # 获取远程脚本的版本号
-  REMOTE_VERSION=$(curl -s "${RAW_BASE_URL}/dns-unlock.sh" | grep "VERSION=" | cut -d '"' -f 2)
-  
-  # 当前脚本的版本号
- CURRENT_VERSION=$(grep 'VERSION=' /root/dns-unlock.sh | cut -d '"' -f 2)
-  
-  echo -e "\033[1;33m当前版本：$CURRENT_VERSION\033[0m"
-  echo -e "\033[1;33m远程版本：$REMOTE_VERSION\033[0m"
-  
-  # 比较版本号
-  if [ "$REMOTE_VERSION" \> "$CURRENT_VERSION" ]; then
-    echo -e "\033[1;32m检测到新版本：$REMOTE_VERSION\033[0m"
-    echo -e "\033[1;33m正在下载并更新脚本...\033[0m"
-    
-    # 下载并替换当前脚本
-    curl -o /root/dns-unlock.sh "${RAW_BASE_URL}/dns-unlock.sh"
-    if [ $? -eq 0 ]; then
-      echo -e "\033[1;32m脚本已成功更新为版本 $REMOTE_VERSION\033[0m"
-      
-      # 设置脚本可执行权限
-      chmod +x /root/dns-unlock.sh
-
-      # 重新执行更新后的脚本
-      echo -e "\033[1;34m重新启动脚本...\033[0m"
-      /root/dns-unlock.sh
-      exit 0
-    else
-      echo -e "\033[31m[错误] 下载新脚本失败，请检查网络连接！\033[0m"
-    fi
-  else
-    echo -e "\033[1;32m当前已经是最新版本，无需更新！\033[0m"
-  fi
+  update_management_script
   ;;
-  
+
   0)
   echo -e "\033[1;31m退出脚本...\033[0m"
   exit 0

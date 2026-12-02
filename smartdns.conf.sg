@@ -1,5 +1,8 @@
-# 监听53端口
-bind [::]:53
+# 默认仅本机使用；远程 DNS 需自行配置监听地址及访问控制
+bind 127.0.0.1:53
+bind [::1]:53
+bind-tcp 127.0.0.1:53
+bind-tcp [::1]:53
 
 # 设置默认的上游 DNS
 server 1.0.0.1  # 主 DNS，Cloudfare Public DNS
@@ -927,5 +930,37 @@ nameserver /soku.com/sg
 nameserver /youku.com/sg
 nameserver /ykimg.com/sg
 
-
-
+# 2026-12-02: sync SNIProxy snapshot; retain existing domain/group choices
+nameserver /ntd-tgc.cdn.hinet.net/sg
+nameserver /ofiii.com/sg
+nameserver /ntdofifreepc-tgc.cdn.hinet.net/sg
+nameserver /www.bilibili.com/sg
+nameserver /api.bilibili.com/sg
+nameserver /api.biliapi.net/sg
+nameserver /api.biliapi.com/sg
+nameserver /app.bilibili.com/sg
+nameserver /app.biliapi.net/sg
+nameserver /app.biliapi.com/sg
+nameserver /grpc.biliapi.net/sg
+nameserver /api.games.umamusume.jp/sg
+nameserver /livestream-cdn.9vms.com.au/sg
+nameserver /9now-livestreams-hd-t.akamaized.net/sg
+nameserver /edv021asd.freetls.fastly.net/sg
+nameserver /10.com.au/sg
+nameserver /d2yrmv70395w79.cloudfront.net/sg
+nameserver /d2u3aqiu3i9jpb.cloudfront.net/sg
+nameserver /sbs-vod-dai-prod-01.akamaized.net/sg
+nameserver /cdn-euronews-australia.akamaized.net/sg
+nameserver /sbs-live-prod-01.akamaized.net/sg
+nameserver /sbs-vod-prod-01.akamaized.net/sg
+nameserver /pandalive.co.kr/sg
+nameserver /claude.com/sg
+nameserver /aisandbox-pa.googleapis.com/sg
+nameserver /robinfrontend-pa.googleapis.com/sg
+nameserver /alkalicore-pa.clients6.google.com/sg
+nameserver /waa-pa.clients6.google.com/sg
+nameserver /signaler-pa.clients6.google.com/sg
+nameserver /geminiweb-pa.clients.google.com/sg
+nameserver /geminiweb-pa.clients6.google.com/sg
+nameserver /webchannel-alkalimakersuite-pa.clients6.google.com/sg
+nameserver /melonbooks.co.jp/sg
