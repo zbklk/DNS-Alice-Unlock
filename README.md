@@ -78,9 +78,9 @@ DNS_UNLOCK_REPO="其他用户名/DNS-Alice-Unlock" DNS_UNLOCK_BRANCH="main" /roo
 - 默认精简配置：186 个独立域名，保留原 HK/SG 分组，新补充 AI 等 11 条规则。
 - 全量配置：596 个独立域名，覆盖新版 SNIProxy 的 589 个域名，并保留 SmartDNS 其他原有规则（新增 33 条）。现有配置中的分组优先，不强制切换到 SG。
 - 新安装模板仅监听本机 IPv4/IPv6 的 TCP/UDP 53；现有安装保留原监听设置。若确实需要远程解析，请手动配置监听并仅允许授权客户端访问，禁止公网开放递归。
-- 菜单 2-1：安装并配置；2-4：补齐全量域名（保留现有配置和上游）；2-5：修改 HK/SG 上游并补齐精简配置；2-6：更新官方 SmartDNS 核心；2-7：查看状态及本机解析验证。
+- 菜单 2-1：安装并配置；2-4：补齐全量域名（保留现有配置和上游）；2-5：只修改指定的 HK/SG 上游（保留分流规则）；2-6：更新官方 SmartDNS 核心；2-7：查看状态及本机解析验证。
 - HK、SG 均接受 IPv4、IPv6 或多个以逗号/空格分隔的 IP，留空保留现有组（首次安装留空使用原默认 Alice 地址）。输入应为真实 DNS 上游而不是仅运行 SNIProxy 的服务器；IPv6 地址不用加 CIDR 或端口。
-- 配置更新先下载、校验模板及输入，再备份和重启；本机 example.com A 查询失败将尝试恢复配置、原服务和 resolv.conf。配置备份保存在 /etc/smartdns/smartdns.conf.bak.*；升级核心保留配置，但不承诺自动降级软件包。
+- 配置更新先下载、校验模板及输入，再备份和重启；本机 example.com A 查询失败将尝试恢复配置、原服务和 resolv.conf。配置备份保存在 /etc/smartdns/smartdns.conf.bak.*；升级核心保留配置，并在官方发布提供摘要时校验 SHA-256，但不承诺自动降级软件包。
 - 更新管理脚本使用主菜单 7，完整下载、HTTPS 限制、bash -n 校验及备份后再替换。旧版脚本也可使用下方命令安全更新。
 
 ```bash
@@ -88,3 +88,10 @@ curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent
 ```
 
 域名更新不保证第三方 DNS 或目标平台实际可用。dnsmasq 和全局 resolv.conf 旧菜单未在本次重构范围内。
+
+### 离线检查（不启动服务、不修改系统 DNS）
+
+```bash
+bash -n dns-unlock.sh
+python3 -m unittest discover -s tests -v
+```

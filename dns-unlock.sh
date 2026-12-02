@@ -384,7 +384,7 @@ check_and_install_software() {
 }
 
 install_smartdns() {
-  local dpkg_arch release_arch metadata deb_url temp_deb old_version new_version rc=0
+  local dpkg_arch release_arch metadata deb_url temp_deb old_version new_version asset_digest rc=0
   local mode="${1:-install}"
 
   if [ "$mode" != upgrade ] && command -v smartdns >/dev/null 2>&1; then
@@ -425,6 +425,15 @@ install_smartdns() {
     curl --proto '=https' --proto-redir '=https' --fail --location --show-error --retry 3 \
       --connect-timeout 10 --max-time 300 "$deb_url" -o "$temp_deb" && \
     dpkg-deb --info "$temp_deb" >/dev/null 2>&1; then
+    asset_digest=$(jq -r --arg url "$deb_url" '.assets[] | select(.browser_download_url == $url) | .digest // empty' "$metadata" | head -n 1)
+    if [ -n "$asset_digest" ]; then
+      if [[ ! "$asset_digest" =~ ^sha256:[0-9a-fA-F]{64}$ ]] || ! printf '%s  %s\n' "${asset_digest#sha256:}" "$temp_deb" | sha256sum -c -; then
+        echo "[ERROR] 官方安装包摘要校验失败。"
+        rm -f "$metadata" "$temp_deb"; return 1
+      fi
+    else
+      echo "[INFO] 官方发布未提供摘要，已执行 HTTPS 和软件包元数据检查。"
+    fi
     if [ "$(dpkg-deb -f "$temp_deb" Package)" != smartdns ] || [ "$(dpkg-deb -f "$temp_deb" Architecture)" != "$dpkg_arch" ]; then
       echo "[ERROR] 安装包名称或架构不匹配。"
       rm -f "$metadata" "$temp_deb"; return 1
@@ -498,7 +507,7 @@ smartdns_download() {
 smartdns_prepare() {
   python3 - "$@" <<'PY'
 import sys, re, ipaddress, pathlib
-template, existing, output, hk, sg = sys.argv[1:]
+template, existing, output, hk, sg, mode = sys.argv[1:]
 def read(p):
     return pathlib.Path(p).read_text(encoding='utf-8').splitlines()
 incoming=read(template)
@@ -525,7 +534,7 @@ base=read(existing) if existing!='-' else incoming[:]
 if existing!='-':
     known={d.lower() for l in base if rule(l) for d,g in [rule(l)]}
     extra=[]
-    for d,g in new_rules:
+    for d,g in (new_rules if mode!='upstream' else []):
         if d.lower() not in known:
             extra.append(f'nameserver /{d}/{g}')
             known.add(d.lower())
@@ -564,7 +573,7 @@ smartdns_probe() {
 # Snapshot all touched service/resolver state; restore it on a configuration failure.
 configure_smartdns() (
   local mode="${1:-install}" template="smartdns.conf" work prior="-"
-  local hk sg svc attr="" committed=0 mutated=0
+  local hk sg svc attr="" committed=0 mutated=0 resolv_touched=0 staging=""
   local config="$SMARTDNS_CONFIG_FILE" resolver="/etc/resolv.conf"
   [ "$mode" != full ] || template="smartdns.conf.sg"
   smartdns_requirements || return 1
@@ -580,7 +589,7 @@ configure_smartdns() (
       echo "[ERROR] 配置失败，尝试恢复原配置、解析器和服务状态。"
       systemctl stop smartdns >/dev/null 2>&1 || true
       if [ -f "$work/old.conf" ]; then cp -a "$work/old.conf" "$config" || echo "[ERROR] 配置恢复失败"; else rm -f "$config"; fi
-      if [ -e "$work/resolv" ] || [ -L "$work/resolv" ]; then
+      if (( resolv_touched )) && { [ -e "$work/resolv" ] || [ -L "$work/resolv" ]; }; then
         chattr -i "$resolver" >/dev/null 2>&1 || true
         rm -f "$resolver" && cp -a "$work/resolv" "$resolver" || echo "[ERROR] resolv.conf 恢复失败"
         if [[ "$attr" == *i* ]]; then chattr +i "$resolver" || true; fi
@@ -591,6 +600,7 @@ configure_smartdns() (
         if grep -qx active "$work/$s.state"; then systemctl start "$s" || echo "[ERROR] $s 未恢复启动"; fi
       done
     fi
+    [ -z "$staging" ] || rm -f "$staging"
     rm -rf "$work"
     exit "$rc"
   }
@@ -602,17 +612,17 @@ configure_smartdns() (
   elif [ -f "$config" ] && grep -qE '^[[:space:]]*nameserver[[:space:]]' "$config"; then prior="$config"; fi
   if [ "$mode" != install ] && [ "$prior" = "-" ]; then echo "[ERROR] 未发现现有配置，请先安装。"; return 1; fi
   if [ "$mode" = upstream ]; then
-    # Only change upstreams: use a valid template for validation but skip appending template rules.
+    # Only change upstreams: the template is downloaded for structure validation.
     template="smartdns.conf"
   fi
   smartdns_download "$template" "$work/template" || { echo "[ERROR] 下载失败，现有配置未修改。"; return 1; }
   if [ "$mode" = upstream ]; then
-    echo "[INFO] 此操作保留现有规则和监听设置，并补齐精简配置缺失的规则。"
+    echo "[INFO] 此操作仅修改指定组的上游地址，保留现有分流规则及监听设置。"
   fi
   echo "[INFO] HK/SG 可填写 IPv4、IPv6 或多个以空格/逗号分隔的 IP；留空保留现有上游（新安装使用默认值）。"
   read -r -p "HK DNS: " hk || return 1
   read -r -p "SG DNS: " sg || return 1
-  smartdns_prepare "$work/template" "$prior" "$work/candidate" "$hk" "$sg" || { echo "[ERROR] 配置验证失败，未修改系统。"; return 1; }
+  smartdns_prepare "$work/template" "$prior" "$work/candidate" "$hk" "$sg" "$mode" || { echo "[ERROR] 配置验证失败，未修改系统。"; return 1; }
   check_port_53_is_manageable || return 1
   [ "$mode" = install ] || systemctl is-active --quiet smartdns || { echo "[ERROR] SmartDNS 未运行，请先启动或重新安装。"; return 1; }
   if [ -f "$config" ]; then
@@ -624,10 +634,16 @@ configure_smartdns() (
   for svc in smartdns dnsmasq systemd-resolved; do
     { systemctl is-enabled "$svc" 2>/dev/null || true; systemctl is-active "$svc" 2>/dev/null || true; } > "$work/$svc.state"
   done
-  if [ "$mode" = install ]; then backup_resolv_conf_once || return 1; fi
+  staging=$(mktemp "$config.new.XXXXXXXX") || return 1
+  install -m 0644 "$work/candidate" "$staging" || return 1
   mutated=1
-  if [ "$mode" = install ]; then stop_services_using_port_53 || return 1; fi
-  install -m 0644 "$work/candidate" "$config.new" && mv -f "$config.new" "$config" || return 1
+  if [ "$mode" = install ]; then
+    resolv_touched=1
+    backup_resolv_conf_once || return 1
+    stop_services_using_port_53 || return 1
+  fi
+  mv -f "$staging" "$config" || return 1
+  staging=""
   systemctl restart smartdns || { journalctl -u smartdns -n 20 --no-pager || true; return 1; }
   sleep 2
   smartdns_probe || { echo "[ERROR] 本机 DNS 查询验证失败。"; return 1; }
@@ -668,7 +684,7 @@ update_management_script() {
     "$RAW_BASE_URL/dns-unlock.sh" -o "$candidate" || ! bash -n "$candidate"; then
     rm -f "$candidate"; echo "[ERROR] 下载或语法校验失败，原脚本未修改。"; return 1
   fi
-  remote=$(sed -n 's/^VERSION="\(V_[0-9][0-9.]*\)"$/\1/p' "$candidate")
+  remote=$(sed -n 's/^VERSIO[N]="\(V_[0-9][0-9.]*\)"$/\1/p' "$candidate")
   if [[ ! "$remote" =~ ^V_[0-9]+\.[0-9]+\.[0-9]+$ ]]; then rm -f "$candidate"; return 1; fi
   if [ "$remote" = "$VERSION" ] || [ "$(printf '%s\n' "$remote" "$VERSION" | sort -V | tail -1)" != "$remote" ]; then
     rm -f "$candidate"; echo "[INFO] 当前版本不低于远端。"; return 0
