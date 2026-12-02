@@ -394,8 +394,14 @@ validate_smartdns_deb() (
   work=$(mktemp -d /tmp/smartdns-verify.XXXXXXXX) || return 1
   trap 'rm -rf -- "$work"' EXIT
   dpkg-deb -x "$deb" "$work" || return 1
-  [ -f "$work/usr/sbin/smartdns" ] && [ ! -L "$work/usr/sbin/smartdns" ] || return 1
-  python3 - "$work/usr/sbin/smartdns" "$expected" <<'PY'
+  local binary="$work/usr/sbin/smartdns"
+  # Upstream bundled releases link /usr/sbin/smartdns to a launcher; verify the bundled ELF instead.
+  if [ -L "$binary" ]; then
+    [ "$(readlink "$binary")" = /usr/local/lib/smartdns/run-smartdns ] || return 1
+    binary="$work/usr/local/lib/smartdns/smartdns"
+  fi
+  [ -f "$binary" ] && [ ! -L "$binary" ] || return 1
+  python3 - "$binary" "$expected" <<'PY'
 import sys, struct
 expected = {
     "amd64": (2,1,62), "arm64": (2,1,183), "armhf": (1,1,40),

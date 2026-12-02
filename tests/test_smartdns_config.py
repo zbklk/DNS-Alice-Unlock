@@ -1,5 +1,6 @@
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -58,6 +59,19 @@ class ConfigTests(unittest.TestCase):
         for invalid in ("999.2.3.4","2001:db8::/64","127.0.0.1","::1","0.0.0.0","ff02::1","fe80::1%eth0","1.1.1.1;touch"):
             with self.subTest(invalid=invalid):
                 self.candidate(hk=invalid,ok=False)
+    def test_elf_architecture(self):
+        helper = SCRIPT.split("validate_smartdns_deb() (",1)[1].split("<<'PY'\n",1)[1].split("\nPY\n",1)[0]
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td)/"smartdns"
+            for klass,endian,machine,arch,ok in [(2,1,62,"amd64",True),(2,1,183,"arm64",True),(2,1,183,"amd64",False),(1,2,8,"mips",True),(1,2,8,"mipsel",False)]:
+                header=bytearray(64)
+                header[:4]=b"\x7fELF"
+                header[4:6]=bytes((klass,endian))
+                struct.pack_into("<H" if endian==1 else ">H",header,18,machine)
+                path.write_bytes(header)
+                result=subprocess.run([sys.executable,"-c",helper,str(path),arch],capture_output=True,text=True)
+                self.assertEqual(result.returncode==0,ok,result.stderr)
+
     def test_bad_template(self):
         with tempfile.TemporaryDirectory() as td:
             path=pathlib.Path(td)/"bad.conf"
