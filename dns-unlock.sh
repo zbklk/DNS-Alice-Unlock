@@ -4,7 +4,7 @@
 # 请确保使用 root 权限运行此脚本
 
 # 脚本版本和更新时间
-VERSION="V_1.5.0"
+VERSION="V_1.5.1"
 LAST_UPDATED="2026-12-02"
 
 # Fork 后只需修改下面的默认仓库，或在运行时设置 DNS_UNLOCK_REPO/DNS_UNLOCK_BRANCH。
@@ -383,6 +383,35 @@ check_and_install_software() {
     done
 }
 
+# Official release packages use Architecture: all even for arch-specific ELF binaries.
+validate_smartdns_deb() (
+  local deb="$1" expected="$2" pkg arch work
+  pkg=$(dpkg-deb -f "$deb" Package) || return 1
+  arch=$(dpkg-deb -f "$deb" Architecture) || return 1
+  echo "[INFO] DEB Package=$pkg Architecture=$arch，系统架构=$expected"
+  [ "$pkg" = smartdns ] || return 1
+  [ "$arch" = "$expected" ] || [ "$arch" = all ] || return 1
+  work=$(mktemp -d /tmp/smartdns-verify.XXXXXXXX) || return 1
+  trap 'rm -rf -- "$work"' EXIT
+  dpkg-deb -x "$deb" "$work" || return 1
+  [ -f "$work/usr/sbin/smartdns" ] && [ ! -L "$work/usr/sbin/smartdns" ] || return 1
+  python3 - "$work/usr/sbin/smartdns" "$expected" <<'PY'
+import sys, struct
+expected = {
+    "amd64": (2,1,62), "arm64": (2,1,183), "armhf": (1,1,40),
+    "i386": (1,1,3), "mips": (1,2,8), "mipsel": (1,1,8)
+}
+with open(sys.argv[1], "rb") as f:
+    header = f.read(64)
+if len(header) < 20 or header[:4] != b"\x7fELF" or header[5] not in (1,2):
+    sys.exit("Invalid ELF header")
+actual = (header[4], header[5], struct.unpack_from("<H" if header[5]==1 else ">H", header, 18)[0])
+if actual != expected.get(sys.argv[2]):
+    sys.exit(f"ELF architecture mismatch: {actual}, expected {expected.get(sys.argv[2])}")
+print("[OK] SmartDNS ELF architecture matches " + sys.argv[2])
+PY
+)
+
 install_smartdns() {
   local dpkg_arch release_arch metadata deb_url temp_deb old_version new_version asset_digest rc=0
   local mode="${1:-install}"
@@ -434,8 +463,8 @@ install_smartdns() {
     else
       echo "[INFO] 官方发布未提供摘要，已执行 HTTPS 和软件包元数据检查。"
     fi
-    if [ "$(dpkg-deb -f "$temp_deb" Package)" != smartdns ] || [ "$(dpkg-deb -f "$temp_deb" Architecture)" != "$dpkg_arch" ]; then
-      echo "[ERROR] 安装包名称或架构不匹配。"
+    if ! validate_smartdns_deb "$temp_deb" "$dpkg_arch"; then
+      echo "[ERROR] 安装包名称、DEB 架构或实际 ELF 架构校验失败。"
       rm -f "$metadata" "$temp_deb"; return 1
     fi
     old_version=$(dpkg-query -W -f='${Version}' smartdns 2>/dev/null || true)

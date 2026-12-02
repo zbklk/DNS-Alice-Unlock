@@ -95,3 +95,7 @@ curl -fsSL --proto '=https' --proto-redir '=https' https://raw.githubusercontent
 bash -n dns-unlock.sh
 python3 -m unittest discover -s tests -v
 ```
+
+## V1.5.1（2026-12-02）
+
+修复官方 SmartDNS DEB 使用 `Architecture: all` 导致 amd64 等系统误判的问题。保留官方 SHA-256（若提供）、包名、架构标签检查，并额外检查包中 `/usr/sbin/smartdns` 的 ELF 类别、字节序及机器类型，拒绝实际架构不匹配的程序。无需修改现有分流配置。
