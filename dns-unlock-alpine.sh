@@ -52,7 +52,7 @@ port_check() {
     if command -v ss >/dev/null; then ss -lntu; else netstat -lntu; fi
 }
 port_busy() {
-    port_check | awk 'NR>1 && $4 ~ /:53$/ { found=1 } END { exit !found }'
+    port_check | awk '$1 ~ /^(tcp|udp)/ && ($4 ~ /:53$/ || $5 ~ /:53$/) { found=1 } END { exit !found }'
 }
 valid_ip() {
     # 仅允许数值 IP，可带 #端口；最终由 dnsmasq 语法检查
@@ -166,6 +166,7 @@ apply() {
     local rules="$1" defaults="$2" hk="$3" sg="$4" f
     build "$rules" "$defaults" "$hk" "$sg" "$WORK/candidate" || { err "配置生成或语法检查失败，未修改 DNS"; return 1; }
     if ! active && port_busy; then err "53 端口已占用，未修改 DNS"; return 1; fi
+    rm -f "$WORK/prev.conf" "$WORK/prev.resolv"
     cp -a "$CONF" "$WORK/prev.conf" && cp -a "$RES" "$WORK/prev.resolv" || return 1
     for f in rules defaults hk sg; do
         rm -f "$WORK/prev.$f"
