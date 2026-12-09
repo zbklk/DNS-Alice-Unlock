@@ -26,6 +26,7 @@ fetch() {
 managed() { [ -f "$STATE/ready" ]; }
 need() { managed || { err "请先选择 1 安装"; return 1; }; }
 active() { rc-service dnsmasq status >/dev/null 2>&1; }
+restart_service() { if active; then rc-service dnsmasq restart; else rc-service dnsmasq start; fi; }
 enabled() { [ -L /etc/runlevels/default/dnsmasq ]; }
 copy_replace() {
     # 保留原始符号链接或文件；在相同目录内替换
@@ -135,11 +136,15 @@ build() {
     dnsmasq --test -C "$out"
 }
 rollback() {
+    local f
     [ "$TX" = 1 ] || return 0
     TX=0
     err "操作失败，正在恢复之前的配置"
     rc-service dnsmasq stop >/dev/null 2>&1 || :
-    if ! copy_replace "$WORK/prev.conf" "$CONF"; then err "配置恢复失败: $WORK/prev.conf"; fi
+    if ! copy_replace "$WORK/prev.conf" "$CONF"; then err "配置恢复失败，请检查 $STATE/package.conf"; fi
+    for f in rules defaults hk sg; do
+        if [ -f "$WORK/prev.$f" ]; then cp "$WORK/prev.$f" "$STATE/$f" || err "状态恢复失败: $f"; else rm -f "$STATE/$f"; fi
+    done
     if [ "$WAS_ACTIVE" = 1 ]; then
         if ! rc-service dnsmasq start; then
             err "旧 DNS 服务启动失败，改用原始系统 DNS"
@@ -158,26 +163,32 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 apply() {
-    local rules="$1" defaults="$2" hk="$3" sg="$4"
+    local rules="$1" defaults="$2" hk="$3" sg="$4" f
     build "$rules" "$defaults" "$hk" "$sg" "$WORK/candidate" || { err "配置生成或语法检查失败，未修改 DNS"; return 1; }
     if ! active && port_busy; then err "53 端口已占用，未修改 DNS"; return 1; fi
     cp -a "$CONF" "$WORK/prev.conf" && cp -a "$RES" "$WORK/prev.resolv" || return 1
+    for f in rules defaults hk sg; do
+        rm -f "$WORK/prev.$f"
+        if [ -f "$STATE/$f" ]; then cp "$STATE/$f" "$WORK/prev.$f" || return 1; fi
+    done
     WAS_ACTIVE=0; active && WAS_ACTIVE=1
     WAS_ENABLED=0; enabled && WAS_ENABLED=1
     TX=1
     chmod 644 "$WORK/candidate"
     if ! copy_replace "$WORK/candidate" "$CONF" ||
-       ! rc-service dnsmasq restart ||
+       ! restart_service ||
        ! probe @127.0.0.1 ||
        ! set_local ||
        ! probe_system ||
        ! rc-update add dnsmasq default; then rollback; return 1; fi
-    TX=0
     # 设置存档与已验证的配置一起保留，更新失败不会覆盖自定义上游
-    cp "$rules" "$STATE/rules" || { err "规则存档失败，请检查磁盘"; return 1; }
-    printf '%s\n' "$defaults" > "$STATE/defaults" &&
-    printf '%s\n' "$hk" > "$STATE/hk" &&
-    printf '%s\n' "$sg" > "$STATE/sg" || { err "上游存档失败"; return 1; }
+    if ! cp "$rules" "$STATE/rules" ||
+       ! printf '%s\n' "$defaults" > "$STATE/defaults" ||
+       ! printf '%s\n' "$hk" > "$STATE/hk" ||
+       ! printf '%s\n' "$sg" > "$STATE/sg"; then
+        err "设置存档失败"; rollback; return 1
+    fi
+    TX=0
     ok "已应用 DNS 分流；系统及软件源域名解析通过"
 }
 fresh() {
@@ -247,7 +258,10 @@ edit_groups() {
 start_dns() { need && reapply "$(cat "$STATE/defaults")" "$(cat "$STATE/hk")" "$(cat "$STATE/sg")"; }
 stop_dns() {
     need || return 1
-    restore_resolver && rc-service dnsmasq stop && { if enabled; then rc-update del dnsmasq default; else :; fi; } && ok "已停止 DNS 分流并恢复原始 DNS"
+    restore_resolver || return 1
+    if active; then rc-service dnsmasq stop || return 1; fi
+    if enabled; then rc-update del dnsmasq default || return 1; fi
+    ok "已停止 DNS 分流并恢复原始 DNS"
 }
 status_dns() {
     echo "版本: $VERSION"
